@@ -1,0 +1,57 @@
+name: make-video
+on:
+  workflow_dispatch:
+jobs:
+  video:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-noto-core libfribidi0
+          python3 -m pip install --break-system-packages pillow
+      - name: Make video
+        run: |
+          cat > make.py <<'PY'
+          import os, subprocess, textwrap
+          from PIL import Image, ImageDraw, ImageFont, ImageEnhance, ImageOps
+          FONT = "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf"
+          SCENES = [
+            "१३ दिन: जब संसार सकिन लागेको थियो",
+            "सन् १९६२। अमेरिका र सोभियत संघ आमनेसामने थिए।",
+            "अमेरिकी जासुसी विमानले क्युबामा क्षेप्यास्त्र केन्द्र भेट्टायो।",
+            "राष्ट्रपति केनेडीले क्युबा वरिपरि घेराबन्दी गर्ने निर्णय गरे।",
+            "समुद्रमुनि एक अधिकारीको संयमले आणविक प्रहार रोकियो।",
+            "अन्ततः सोभियत संघ क्षेप्यास्त्र हटाउन सहमत भयो।",
+          ]
+          SECONDS = 6
+          parts = []
+          for i, text in enumerate(SCENES, 1):
+              photo = f"images/{i}.jpg"
+              if os.path.exists(photo):
+                  img = ImageOps.fit(Image.open(photo).convert("RGB"), (1280, 720))
+                  img = ImageEnhance.Brightness(img).enhance(0.55)
+              else:
+                  img = Image.new("RGB", (1280, 720), (12, 16, 28))
+              d = ImageDraw.Draw(img)
+              font = ImageFont.truetype(FONT, 48)
+              wrapped = "\n".join(textwrap.wrap(text, 40))
+              d.multiline_text((640, 360), wrapped, font=font, fill="white",
+                               anchor="mm", align="center", spacing=20,
+                               stroke_width=2, stroke_fill="black")
+              img.save(f"s{i}.png")
+              fade = f"fade=in:0:25,fade=out:st={SECONDS-1}:d=1,format=yuv420p"
+              subprocess.run(["ffmpeg", "-y", "-loop", "1", "-framerate", "25",
+                  "-i", f"s{i}.png", "-t", str(SECONDS), "-vf", fade,
+                  "-c:v", "libx264", f"s{i}.mp4"], check=True)
+              parts.append(f"file 's{i}.mp4'\n")
+          open("list.txt", "w").write("".join(parts))
+          subprocess.run(["ffmpeg", "-y", "-f", "concat", "-i", "list.txt",
+              "-c", "copy", "video.mp4"], check=True)
+          PY
+          python3 make.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: my-video
+          path: video.mp4
