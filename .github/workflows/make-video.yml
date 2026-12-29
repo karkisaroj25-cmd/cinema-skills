@@ -10,7 +10,42 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg fonts-noto-core libfribidi0
-          python3 -m pip install --break-system-packages pillow
+          python3 -m pip install --break-system-packages pillow edge-tts
+      - name: Get photos
+        run: |
+          cat > fetch.py <<'PY'
+          import json, os, urllib.parse, urllib.request
+          QUERIES = ["Kennedy Khrushchev 1961", "Cuban Missile Crisis EXCOMM meeting",
+                     "Cuba missile site 1962 aerial", "Kennedy address Cuba October 1962",
+                     "Soviet submarine B-59", "Soviet ship missiles Cuba 1962 aerial"]
+          UA = {"User-Agent": "cinema-video/1.0 (github actions)"}
+          def get(url):
+              return urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60).read()
+          os.makedirs("images", exist_ok=True)
+          credits, used = [], set()
+          for i, q in enumerate(QUERIES, 1):
+              if os.path.exists(f"images/{i}.jpg"):
+                  continue
+              try:
+                  params = urllib.parse.urlencode({"action": "query", "format": "json",
+                      "generator": "search", "gsrsearch": q + " filetype:bitmap",
+                      "gsrnamespace": 6, "gsrlimit": 20, "prop": "imageinfo",
+                      "iiprop": "url|extmetadata", "iiurlwidth": 1920})
+                  data = json.loads(get("https://commons.wikimedia.org/w/api.php?" + params))
+                  pages = data.get("query", {}).get("pages", {}).values()
+                  for p in sorted(pages, key=lambda p: p["index"]):
+                      info = p["imageinfo"][0]
+                      lic = info.get("extmetadata", {}).get("LicenseShortName", {}).get("value", "")
+                      if lic.lower().startswith("public domain") and p["title"] not in used:
+                          open(f"images/{i}.jpg", "wb").write(get(info["thumburl"]))
+                          used.add(p["title"])
+                          credits.append(f"{i}. {p['title']} ({lic}) {info['descriptionurl']}")
+                          break
+              except Exception as e:
+                  print("photo", i, "failed:", e)
+          open("credits.txt", "w").write("\n".join(credits) + "\n")
+          PY
+          python3 fetch.py
       - name: Make video
         run: |
           cat > make.py <<'PY'
@@ -25,26 +60,44 @@ jobs:
             "समुद्रमुनि एक अधिकारीको संयमले आणविक प्रहार रोकियो।",
             "अन्ततः सोभियत संघ क्षेप्यास्त्र हटाउन सहमत भयो।",
           ]
-          SECONDS = 6
           parts = []
           for i, text in enumerate(SCENES, 1):
-              photo = f"images/{i}.jpg"
-              if os.path.exists(photo):
-                  img = ImageOps.fit(Image.open(photo).convert("RGB"), (1280, 720))
-                  img = ImageEnhance.Brightness(img).enhance(0.55)
+              subprocess.run(["edge-tts", "--voice", "ne-NP-SagarNeural",
+                  "--rate=-5%", "--text", text, "--write-media", f"a{i}.mp3"], check=True)
+              length = float(subprocess.check_output(["ffprobe", "-v", "error",
+                  "-show_entries", "format=duration", "-of", "csv=p=0", f"a{i}.mp3"]))
+              seconds = round(length + 1.5, 2)
+
+              over = Image.new("RGBA", (1280, 720), (0, 0, 0, 0))
+              d = ImageDraw.Draw(over)
+              font = ImageFont.truetype(FONT, 40)
+              d.multiline_text((640, 610), "\n".join(textwrap.wrap(text, 46)),
+                               font=font, fill="white", anchor="mm", align="center",
+                               spacing=14, stroke_width=3, stroke_fill="black")
+              over.save(f"t{i}.png")
+
+              clip, photo = f"clips/{i}.mp4", f"images/{i}.jpg"
+              if os.path.exists(clip):
+                  source = ["-stream_loop", "-1", "-i", clip]
+                  move = ("scale=1280:720:force_original_aspect_ratio=increase,"
+                          "crop=1280:720,fps=25")
               else:
-                  img = Image.new("RGB", (1280, 720), (12, 16, 28))
-              d = ImageDraw.Draw(img)
-              font = ImageFont.truetype(FONT, 48)
-              wrapped = "\n".join(textwrap.wrap(text, 40))
-              d.multiline_text((640, 360), wrapped, font=font, fill="white",
-                               anchor="mm", align="center", spacing=20,
-                               stroke_width=2, stroke_fill="black")
-              img.save(f"s{i}.png")
-              fade = f"fade=in:0:25,fade=out:st={SECONDS-1}:d=1,format=yuv420p"
-              subprocess.run(["ffmpeg", "-y", "-loop", "1", "-framerate", "25",
-                  "-i", f"s{i}.png", "-t", str(SECONDS), "-vf", fade,
-                  "-c:v", "libx264", f"s{i}.mp4"], check=True)
+                  if os.path.exists(photo):
+                      img = ImageOps.fit(Image.open(photo).convert("RGB"), (2560, 1440))
+                  else:
+                      img = Image.new("RGB", (2560, 1440), (12, 16, 28))
+                  img.save(f"b{i}.png")
+                  source = ["-i", f"b{i}.png"]
+                  move = (f"zoompan=z='1+0.15*on/{int(seconds*25)}':x='iw/2-iw/zoom/2':"
+                          f"y='ih/2-ih/zoom/2':d={int(seconds*25)+1}:s=1280x720:fps=25")
+
+              graph = (f"[0:v]{move}[bg];[bg][1:v]overlay,"
+                       f"fade=in:0:20,fade=out:st={seconds-0.8}:d=0.8,format=yuv420p[v];"
+                       "[2:a]adelay=500:all=1,apad[a]")
+              subprocess.run(["ffmpeg", "-y", *source, "-i", f"t{i}.png", "-i", f"a{i}.mp3",
+                  "-filter_complex", graph, "-map", "[v]", "-map", "[a]",
+                  "-t", str(seconds), "-c:v", "libx264", "-c:a", "aac",
+                  "-ar", "44100", "-ac", "2", f"s{i}.mp4"], check=True)
               parts.append(f"file 's{i}.mp4'\n")
           open("list.txt", "w").write("".join(parts))
           subprocess.run(["ffmpeg", "-y", "-f", "concat", "-i", "list.txt",
@@ -54,4 +107,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: my-video
-          path: video.mp4
+          path: |
+            video.mp4
+            credits.txt
+            images/
